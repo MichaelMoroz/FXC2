@@ -823,7 +823,11 @@ clones vkd3d into `~/fxc2`, applies `patches/`, and writes `bin/`.
     part (`return float4(lam, w)`). It is marked before copy propagation, which removes precise temporaries,
     goes with the value through clones and replacements, and is marked again from what is precise before mad
     fusion, which leaves precise sums alone, and before the bytecode, which writes the flag (shader model 5)
-    for the components each float, comparison, conversion or move instruction writes. `precise` on a
+    for all four components of each float, comparison, conversion or move instruction: the write mask known
+    then is the value's, and registers are given out to components later, so a flag for "the components
+    written" could name one that the instruction does not write (`mul [precise(x)] r2.z`) and leave it
+    imprecise. Unity compiles with `D3DCOMPILE_ENABLE_BACKWARDS_COMPATIBILITY`, which changes none of this.
+    `precise` on a
     function's return value is taken (it was E5001). And an `[unroll]` loop inside an `[unroll]` loop is
     unrolled after the outer one: tried first, a bound taken from the outer counter (`for (k = 0; k < j; ++k)`,
     a triangular matrix) was not a constant yet and it failed at 1024 iterations (E5032), where FXC unrolls
@@ -833,7 +837,18 @@ clones vkd3d into `~/fxc2`, applies `patches/`, and writes `bin/`.
     every pass FXC marks entirely precise is so here too but for one exact `round_ni`, and the `mad`s left
     are in the passes without precise code (FXC has them there too). Code size grows by 2.5 % over the 25
     programs both builds compile, 4.8 % at most. `tests/shaders/precise_ps.hlsl` (with `// precise: all`:
-    every float instruction precise, no `mad`), `tests/shaders/nested_unroll_ps.hlsl`.
+    every float instruction precise over every component it writes, no `mad`),
+    `tests/shaders/nested_unroll_ps.hlsl`.
+69. **Two miscompiles** that a deterministic solver's bit-for-bit tests found (DeterministicShaderAVBD,
+    `scene mixed 30 8` against its CPU reference, in Unity 2022.3 on an RTX 5090; with these and 68 its
+    scenes pass with every pass compiled here, as they did with FXC). Copy propagation moved a float `mov`'s
+    negation into an instruction that reads the value as an integer: `asuint(-x) & 0x7fffffff` became
+    `and r1.x, -r0.x, l(0x7fffffff)`, where `-` negates the integer, so `abs(-x)` written with bits was
+    nonsense; a modifier now goes only into a source of the type it was written for. And the vectorizer put
+    casts of one value to different types into one vector cast: `(uint)v.x` beside `(float)v.x, (float)v.y`
+    became one `uint3` cast and the floats got the integers' bits (a contact's bodies, kept as floats, were
+    denormals); expressions are grouped now only when their results have the same type. Both were in vkd3d
+    before patch 68. `tests/shaders/neg_bits_ps.hlsl`, `tests/shaders/cast_types_ps.hlsl`.
 
 ## Tests
 

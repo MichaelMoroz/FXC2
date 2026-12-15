@@ -67,3 +67,4 @@ vkd3d-2.1-93-gcfcb4833
 0066-vkd3d-shader-hlsl-Attribute-arguments-may-be-constan.patch
 0067-vkd3d-shader-hlsl--flatten--leaves-a-block-with-a-ju.patch
 0068-vkd3d-shader-hlsl-precise-and-unroll-loops-inside-un.patch
+0069-vkd3d-shader-Two-miscompiles-a-negated-float-read-as.patch

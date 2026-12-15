@@ -81,7 +81,15 @@ def imprecise_float_ops(blob_path):
     if rc:
         return ["(no disassembly)"]
     ops = [l.strip() for l in text.splitlines() if FLOAT_ALU.match(l.strip())]
-    return [l for l in ops if "[precise" not in l or l.startswith("mad")]
+    return [l for l in ops if l.startswith("mad") or not precise_covers_dst(l)]
+
+
+def precise_covers_dst(line):
+    """[precise] covers every component; [precise(xz)] only those, and has to name what the instruction writes."""
+    m = re.search(r"\[precise(?:\(([xyzw]+)\))?\]\s+\w+\.([xyzw]+)", line)
+    if not m:
+        return "[precise]" in line
+    return m.group(1) is None or set(m.group(2)) <= set(m.group(1))
 
 
 def compile_fxc2(src, profile, out, pipeline):

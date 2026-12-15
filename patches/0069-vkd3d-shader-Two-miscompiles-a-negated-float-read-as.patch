@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fxc2 <fxc2@localhost>
+Date: Tue, 15 Dec 2026 08:00:00 +0100
+Subject: [PATCH 69/69] vkd3d-shader: Two miscompiles: a negated float read as
+ an integer, and casts to different types vectorized together.
+
+---
+ libs/vkd3d-shader/hlsl_codegen.c | 5 +++++
+ libs/vkd3d-shader/ir.c           | 8 ++++++++
+ 2 files changed, 13 insertions(+)
+
+diff --git a/libs/vkd3d-shader/hlsl_codegen.c b/libs/vkd3d-shader/hlsl_codegen.c
+index 2205e015..d6c1517b 100644
+--- a/libs/vkd3d-shader/hlsl_codegen.c
++++ b/libs/vkd3d-shader/hlsl_codegen.c
+@@ -4489,6 +4489,11 @@ static bool is_same_vectorizable_expr(struct hlsl_ir_expr *a, struct hlsl_ir_exp
+     if (a->op != b->op)
+         return false;
+ 
++    /* fxc2: a cast is told by its result: (uint)x and (float)x of one x made
++     * one uint vector cast, and the float got the bits of the uint. */
++    if (a->node.data_type->e.numeric.type != b->node.data_type->e.numeric.type)
++        return false;
++
+     for (size_t j = 0; j < HLSL_MAX_OPERANDS; ++j)
+     {
+         if (!a->operands[j].node)
+diff --git a/libs/vkd3d-shader/ir.c b/libs/vkd3d-shader/ir.c
+index 253b8d0b..3c8ec839 100644
+--- a/libs/vkd3d-shader/ir.c
++++ b/libs/vkd3d-shader/ir.c
+@@ -18037,6 +18037,14 @@ static enum vkd3d_result vsir_program_copy_propagation(struct vsir_program *prog
+             mov_src = &mov->src[0];
+             data_type = src->reg.data_type;
+ 
++            /* A modifier means what the type that reads it says: the negation
++             * of a float mov, read as an integer (asuint(-x) & m), is not the
++             * negation of the integer. A modifier is the type of the operand
++             * it stands on, not of the mov's destination, which a reinterpret
++             * changes. Such a mov stays. */
++            if (mov_src->modifiers != VKD3DSPSM_NONE && data_type != mov_src->reg.data_type)
++                continue;
++
+             TRACE("Propagating write to sr%u into %s instruction.\n",
+                     src->reg.idx[0].offset, vsir_opcode_get_name(ins->opcode, "<unknown>"));
+ 
+-- 
+2.43.0
+

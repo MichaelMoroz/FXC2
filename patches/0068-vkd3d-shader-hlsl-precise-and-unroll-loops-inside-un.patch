@@ -8,8 +8,8 @@ Subject: [PATCH 68/68] vkd3d-shader/hlsl: precise, and [unroll] loops inside
  libs/vkd3d-shader/hlsl.c         |  18 ++
  libs/vkd3d-shader/hlsl.h         |   4 +
  libs/vkd3d-shader/hlsl.y         |   6 +-
- libs/vkd3d-shader/hlsl_codegen.c | 281 ++++++++++++++++++++++++++++++-
- 4 files changed, 303 insertions(+), 6 deletions(-)
+ libs/vkd3d-shader/hlsl_codegen.c | 285 ++++++++++++++++++++++++++++++-
+ 4 files changed, 307 insertions(+), 6 deletions(-)
 
 diff --git a/libs/vkd3d-shader/hlsl.c b/libs/vkd3d-shader/hlsl.c
 index aa7279a2..6abbf619 100644
@@ -82,7 +82,7 @@ index 4790ac53..2bbb40e7 100644
                          "Unexpected modifier used on a function.");
              if (!(type = apply_type_modifiers(ctx, $2, &modifiers, true, &@1)))
 diff --git a/libs/vkd3d-shader/hlsl_codegen.c b/libs/vkd3d-shader/hlsl_codegen.c
-index 7224e25f..386c89d0 100644
+index 7224e25f..2205e015 100644
 --- a/libs/vkd3d-shader/hlsl_codegen.c
 +++ b/libs/vkd3d-shader/hlsl_codegen.c
 @@ -1010,6 +1010,14 @@ static bool call_replace_func(struct hlsl_ctx *ctx, struct hlsl_ir_node *instr,
@@ -288,13 +288,13 @@ index 7224e25f..386c89d0 100644
  
      for (i = 0; i < 2; ++i)
      {
-@@ -16426,6 +16559,62 @@ static void sm4_generate_vsir_instr_switch(struct hlsl_ctx *ctx,
+@@ -16426,6 +16559,66 @@ static void sm4_generate_vsir_instr_switch(struct hlsl_ctx *ctx,
          return;
  }
  
-+/* fxc2: the precise flag, for the components each instruction writes, on the
-+ * instructions made for a precise value: float arithmetic, comparisons,
-+ * conversions and moves, as FXC writes it. Shader model 5 has the bits. */
++/* fxc2: the precise flag on the instructions made for a precise value: float
++ * arithmetic, comparisons, conversions and moves, as FXC writes it. Shader
++ * model 5 has the bits. */
 +static void sm4_mark_vsir_precise(struct vsir_program *program, size_t first)
 +{
 +    size_t i;
@@ -338,8 +338,12 @@ index 7224e25f..386c89d0 100644
 +            case VSIR_OP_RSQ:
 +            case VSIR_OP_SQRT:
 +            case VSIR_OP_UTOF:
++                /* All four components: the write mask here is the value's,
++                 * and temps are allocated to components later, so a mask
++                 * taken from it can name a component the instruction does not
++                 * write (mul [precise(x)] r2.z), which leaves it imprecise. */
 +                if (ins->dst_count == 1)
-+                    ins->flags |= (ins->dst[0].write_mask & VKD3DSP_WRITEMASK_ALL) << VKD3DSI_PRECISE_SHIFT;
++                    ins->flags |= VKD3DSI_PRECISE_XYZW;
 +                break;
 +
 +            default:
@@ -351,7 +355,7 @@ index 7224e25f..386c89d0 100644
  static void sm4_generate_vsir_block(struct hlsl_ctx *ctx, struct hlsl_block *block, struct vsir_program *program)
  {
      struct vkd3d_string_buffer *dst_type_string;
-@@ -16433,6 +16622,8 @@ static void sm4_generate_vsir_block(struct hlsl_ctx *ctx, struct hlsl_block *blo
+@@ -16433,6 +16626,8 @@ static void sm4_generate_vsir_block(struct hlsl_ctx *ctx, struct hlsl_block *blo
  
      LIST_FOR_EACH_ENTRY_SAFE(instr, next, &block->instrs, struct hlsl_ir_node, entry)
      {
@@ -360,7 +364,7 @@ index 7224e25f..386c89d0 100644
          if (instr->data_type)
          {
              if (instr->data_type->class != HLSL_CLASS_SCALAR && instr->data_type->class != HLSL_CLASS_VECTOR)
-@@ -16505,6 +16696,11 @@ static void sm4_generate_vsir_block(struct hlsl_ctx *ctx, struct hlsl_block *blo
+@@ -16505,6 +16700,11 @@ static void sm4_generate_vsir_block(struct hlsl_ctx *ctx, struct hlsl_block *blo
              default:
                  break;
          }
@@ -372,7 +376,7 @@ index 7224e25f..386c89d0 100644
      }
  }
  
-@@ -16517,6 +16713,8 @@ static void sm4_generate_vsir_add_function(struct hlsl_ctx *ctx, struct list *se
+@@ -16517,6 +16717,8 @@ static void sm4_generate_vsir_add_function(struct hlsl_ctx *ctx, struct list *se
  
      ctx->is_patch_constant_func = func == ctx->patch_constant_func;
  
@@ -381,7 +385,7 @@ index 7224e25f..386c89d0 100644
      compute_liveness(ctx, body);
      mark_indexable_vars(ctx, body);
      allocate_temp_registers(ctx, body);
-@@ -18767,10 +18965,64 @@ static void resolve_continues(struct hlsl_ctx *ctx, struct hlsl_block *block, st
+@@ -18767,10 +18969,64 @@ static void resolve_continues(struct hlsl_ctx *ctx, struct hlsl_block *block, st
      }
  }
  
@@ -446,7 +450,7 @@ index 7224e25f..386c89d0 100644
      split_copies(ctx, block);
      for (;;)
      {
-@@ -18779,9 +19031,24 @@ static void loop_unrolling_execute(struct hlsl_ctx *ctx, struct hlsl_block *bloc
+@@ -18779,9 +19035,24 @@ static void loop_unrolling_execute(struct hlsl_ctx *ctx, struct hlsl_block *bloc
           * loop it unrolls, which is most of the compile time once more than
           * a few loops qualify. One loop per nesting level and round is as
           * good: each attempt propagates constants up to its loop by itself. */
@@ -473,7 +477,7 @@ index 7224e25f..386c89d0 100644
      }
      if (hlsl_version_has_sm1_loop_support(ctx))
          hlsl_transform_ir(ctx, identify_loop_limiters, block, block);
-@@ -19920,6 +20187,7 @@ static void process_entry_function(struct hlsl_ctx *ctx, struct vsir_program *pr
+@@ -19920,6 +20191,7 @@ static void process_entry_function(struct hlsl_ctx *ctx, struct vsir_program *pr
      compute_liveness(ctx, body);
      transform_derefs(ctx, divert_written_uniform_derefs_to_temp, body);
  
@@ -481,7 +485,7 @@ index 7224e25f..386c89d0 100644
      loop_unrolling_execute(ctx, body);
      hlsl_run_const_passes(ctx, body);
  
-@@ -20028,7 +20296,10 @@ static void process_entry_function(struct hlsl_ctx *ctx, struct vsir_program *pr
+@@ -20028,7 +20300,10 @@ static void process_entry_function(struct hlsl_ctx *ctx, struct vsir_program *pr
          hlsl_run_folding_passes(ctx, body);
      if (hlsl_version_ge(ctx, 4, 0) && !ctx->compile_info.enforce_ieee_754_fp
              && hlsl_tuning_enabled("VKD3D_HLSL_MAD", true))
