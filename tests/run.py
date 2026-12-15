@@ -4,7 +4,9 @@ Checks, per shader:
   * fxc2 compiles it (and how long that takes);
   * the D3D11 runtime accepts the DXBC (CreateXxxShader on WARP, or the GPU with --gpu), SM4+ only;
   * for shaders with a `// render: <floats>` line, a fullscreen draw matches
-    the same shader compiled by fxc.exe pixel for pixel (within a tolerance).
+    the same shader compiled by fxc.exe pixel for pixel (within a tolerance);
+  * for shaders with a `// precise: all` line, every float arithmetic
+    instruction carries [precise] and none is a mad.
 
 fxc.exe is used purely as the reference; tests still run without it, minus
 the comparison columns.
@@ -67,6 +69,19 @@ def instruction_count(blob_path):
         return None
     return sum(1 for l in text.splitlines()
                if l.strip() and not l.lstrip().startswith(("//", "dcl_", "vs_", "ps_", "gs_", "cs_", "hs_", "ds_")))
+
+
+FLOAT_ALU = re.compile(r"^(add|mul|mad|div|dp2|dp3|dp4|sqrt|rsq|rcp|min|max|frc|round_\w+|exp|log)(_sat)?\b")
+
+
+def imprecise_float_ops(blob_path):
+    """For `// precise: all`: the float arithmetic instructions without [precise], and every mad (a driver may
+    evaluate one fused, so a precise a * b + c stays a mul and an add)."""
+    rc, text, _ = run([FXC2, "-dumpbin", blob_path])
+    if rc:
+        return ["(no disassembly)"]
+    ops = [l.strip() for l in text.splitlines() if FLOAT_ALU.match(l.strip())]
+    return [l for l in ops if "[precise" not in l or l.startswith("mad")]
 
 
 def compile_fxc2(src, profile, out, pipeline):
@@ -132,6 +147,11 @@ def main():
             cols.append("%8s %6s %5s" % ("-", "-", "-"))
 
         status, render = "-", ""
+        if ok and d.get("precise") == "all":
+            loose = imprecise_float_ops(ours)
+            if loose:
+                ok = False
+                msg = "not precise: " + "; ".join(loose[:4]) + ("" if len(loose) <= 4 else " (%d in all)" % len(loose))
         if ok and major >= 4:
             hr = dev.check(stage, open(ours, "rb").read())
             status = "ok" if hr == 0 else "0x%08x" % hr

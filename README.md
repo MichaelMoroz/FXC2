@@ -814,6 +814,26 @@ clones vkd3d into `~/fxc2`, applies `patches/`, and writes `bin/`.
     it a branch, as FXC does, instead of failing: Unity's `ScreenSpaceReflections`, whose `March` has
     `UNITY_FLATTEN if (z.y < depth) { ...; return result; }` in its loop. Below shader model 2.1, which
     has no branches, it is still an error. `tests/shaders/flatten_jump_ps.hlsl`.
+68. **`precise`**, and **`[unroll]` loops inside `[unroll]` loops.** vkd3d parsed `precise` and dropped it:
+    no instruction carried the flag, and `a * b + c` was fused into a `mad` (patch 50), which a driver may
+    evaluate fused, while FXC writes `mul [precise]` and `add [precise]`. A shader that has to give the same
+    bits on every card (a deterministic simulation) differed. Now every instruction a precise variable's value
+    depends on is precise: its operands, every store to a variable it reads, the if, loop or switch around
+    them with their conditions, and, as under FXC, the rest of a variable that is given a precise value in
+    part (`return float4(lam, w)`). It is marked before copy propagation, which removes precise temporaries,
+    goes with the value through clones and replacements, and is marked again from what is precise before mad
+    fusion, which leaves precise sums alone, and before the bytecode, which writes the flag (shader model 5)
+    for the components each float, comparison, conversion or move instruction writes. `precise` on a
+    function's return value is taken (it was E5001). And an `[unroll]` loop inside an `[unroll]` loop is
+    unrolled after the outer one: tried first, a bound taken from the outer counter (`for (k = 0; k < j; ++k)`,
+    a triangular matrix) was not a constant yet and it failed at 1024 iterations (E5032), where FXC unrolls
+    both. Measured on the 26 fragment programs of a deterministic solver's passes that compile standalone
+    (DeterministicShaderAVBD's `Shaders/Passes` with Unity's 2022.3 includes, ps_5_0, against `fxc.exe`
+    10.0.26100): before, one failed with E5032 and no instruction of the others was precise; now all compile,
+    every pass FXC marks entirely precise is so here too but for one exact `round_ni`, and the `mad`s left
+    are in the passes without precise code (FXC has them there too). Code size grows by 2.5 % over the 25
+    programs both builds compile, 4.8 % at most. `tests/shaders/precise_ps.hlsl` (with `// precise: all`:
+    every float instruction precise, no `mad`), `tests/shaders/nested_unroll_ps.hlsl`.
 
 ## Tests
 

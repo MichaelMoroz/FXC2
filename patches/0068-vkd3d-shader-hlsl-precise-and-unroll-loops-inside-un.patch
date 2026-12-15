@@ -1,0 +1,497 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: fxc2 <fxc2@localhost>
+Date: Tue, 15 Dec 2026 07:00:00 +0100
+Subject: [PATCH 68/68] vkd3d-shader/hlsl: precise, and [unroll] loops inside
+ [unroll] loops.
+
+---
+ libs/vkd3d-shader/hlsl.c         |  18 ++
+ libs/vkd3d-shader/hlsl.h         |   4 +
+ libs/vkd3d-shader/hlsl.y         |   6 +-
+ libs/vkd3d-shader/hlsl_codegen.c | 281 ++++++++++++++++++++++++++++++-
+ 4 files changed, 303 insertions(+), 6 deletions(-)
+
+diff --git a/libs/vkd3d-shader/hlsl.c b/libs/vkd3d-shader/hlsl.c
+index aa7279a2..6abbf619 100644
+--- a/libs/vkd3d-shader/hlsl.c
++++ b/libs/vkd3d-shader/hlsl.c
+@@ -3124,8 +3124,22 @@ static struct hlsl_ir_node *clone_switch(struct hlsl_ctx *ctx,
+     return ret;
+ }
+ 
++static struct hlsl_ir_node *clone_instr_by_type(struct hlsl_ctx *ctx,
++        struct clone_instr_map *map, const struct hlsl_ir_node *instr);
++
++/* fxc2: a copy is as precise as what it copies (an unrolled loop's body). */
+ static struct hlsl_ir_node *clone_instr(struct hlsl_ctx *ctx,
+         struct clone_instr_map *map, const struct hlsl_ir_node *instr)
++{
++    struct hlsl_ir_node *ret;
++
++    if ((ret = clone_instr_by_type(ctx, map, instr)))
++        ret->precise = instr->precise;
++    return ret;
++}
++
++static struct hlsl_ir_node *clone_instr_by_type(struct hlsl_ctx *ctx,
++        struct clone_instr_map *map, const struct hlsl_ir_node *instr)
+ {
+     switch (instr->type)
+     {
+@@ -4401,6 +4415,10 @@ void hlsl_replace_node(struct hlsl_ir_node *old, struct hlsl_ir_node *new)
+         VKD3D_ASSERT(old_type->e.numeric.dimy == new_type->e.numeric.dimy);
+     }
+ 
++    /* fxc2: what takes the place of a precise value is precise. */
++    if (old->precise)
++        new->precise = true;
++
+     LIST_FOR_EACH_ENTRY_SAFE(src, next, &old->uses, struct hlsl_src, entry)
+     {
+         hlsl_src_remove(src);
+diff --git a/libs/vkd3d-shader/hlsl.h b/libs/vkd3d-shader/hlsl.h
+index e7e4c88c..6f814f18 100644
+--- a/libs/vkd3d-shader/hlsl.h
++++ b/libs/vkd3d-shader/hlsl.h
+@@ -381,6 +381,10 @@ struct hlsl_ir_node
+      * if, loop or switch it is nested in. */
+     bool adce_live;
+     struct hlsl_ir_node *adce_parent;
++    /* fxc2: the value takes part in computing a variable declared precise,
++     * so it is neither fused nor otherwise rewritten in a way that changes its
++     * bits, and its instructions carry the precise flag (shader model 5). */
++    bool precise;
+     /* Temp. register allocated to store the result of this instruction (if any). */
+     struct hlsl_reg reg;
+ };
+diff --git a/libs/vkd3d-shader/hlsl.y b/libs/vkd3d-shader/hlsl.y
+index 4790ac53..2bbb40e7 100644
+--- a/libs/vkd3d-shader/hlsl.y
++++ b/libs/vkd3d-shader/hlsl.y
+@@ -8466,7 +8466,11 @@ func_prototype_no_attrs:
+                 $3 = mangled;
+             }
+ 
+-            if (modifiers & ~(HLSL_MODIFIERS_MAJORITY_MASK | HLSL_STORAGE_EXPORT | HLSL_STORAGE_STATIC))
++            /* fxc2: "precise float4 main() : SV_Target" makes the returned
++             * value precise, as FXC does; apply_type_modifiers() gives it to
++             * the return type, and so to the return variable. */
++            if (modifiers & ~(HLSL_MODIFIERS_MAJORITY_MASK | HLSL_STORAGE_EXPORT | HLSL_STORAGE_STATIC
++                    | HLSL_MODIFIER_PRECISE))
+                 hlsl_error(ctx, &@1, VKD3D_SHADER_ERROR_HLSL_INVALID_MODIFIER,
+                         "Unexpected modifier used on a function.");
+             if (!(type = apply_type_modifiers(ctx, $2, &modifiers, true, &@1)))
+diff --git a/libs/vkd3d-shader/hlsl_codegen.c b/libs/vkd3d-shader/hlsl_codegen.c
+index 7224e25f..386c89d0 100644
+--- a/libs/vkd3d-shader/hlsl_codegen.c
++++ b/libs/vkd3d-shader/hlsl_codegen.c
+@@ -1010,6 +1010,14 @@ static bool call_replace_func(struct hlsl_ctx *ctx, struct hlsl_ir_node *instr,
+     hlsl_block_init(&block);
+     if ((replacement = func(ctx, instr, &block)))
+     {
++        /* fxc2: what a precise value is lowered to is precise, all of it. */
++        if (instr->precise)
++        {
++            struct hlsl_ir_node *added;
++
++            LIST_FOR_EACH_ENTRY(added, &block.instrs, struct hlsl_ir_node, entry)
++                added->precise = true;
++        }
+         list_move_before(&instr->entry, &block.instrs);
+         if (replacement != instr)
+             hlsl_replace_node(instr, replacement);
+@@ -7822,6 +7830,8 @@ struct adce_state
+     struct hlsl_ir_node **worklist;
+     size_t count, capacity;
+     bool failed;
++    /* For mark_precise(): the roots are the stores to precise variables. */
++    bool precise, any_precise;
+ };
+ 
+ static void adce_mark(struct hlsl_ctx *ctx, struct adce_state *state, struct hlsl_ir_node *instr)
+@@ -7870,6 +7880,25 @@ static bool adce_store_is_root(const struct hlsl_ir_var *var)
+             || var->is_separated_resource || !hlsl_is_numeric_type(hlsl_get_multiarray_element_type(var->data_type));
+ }
+ 
++static bool type_is_precise(const struct hlsl_type *type)
++{
++    size_t i;
++
++    if (type->modifiers & HLSL_MODIFIER_PRECISE)
++        return true;
++    if (type->class == HLSL_CLASS_ARRAY)
++        return type_is_precise(type->e.array.type);
++    if (type->class == HLSL_CLASS_STRUCT)
++    {
++        for (i = 0; i < type->e.record.field_count; ++i)
++        {
++            if (type_is_precise(type->e.record.fields[i].type))
++                return true;
++        }
++    }
++    return false;
++}
++
+ /* Clears the marks, records parents and the stores to each variable, and
+  * marks the instructions that are needed in their own right. */
+ static void adce_collect(struct hlsl_ctx *ctx, struct adce_state *state, struct hlsl_block *block,
+@@ -7881,6 +7910,13 @@ static void adce_collect(struct hlsl_ctx *ctx, struct adce_state *state, struct
+     {
+         instr->adce_live = false;
+         instr->adce_parent = parent;
++        /* What is precise already is a root too, so that whatever it is made
++         * of now (a pass may have built it anew) becomes precise as well. */
++        if (state->precise && instr->precise)
++        {
++            state->any_precise = true;
++            adce_mark(ctx, state, instr);
++        }
+ 
+         switch (instr->type)
+         {
+@@ -7895,8 +7931,19 @@ static void adce_collect(struct hlsl_ctx *ctx, struct adce_state *state, struct
+             case HLSL_IR_STORE:
+             {
+                 struct hlsl_ir_var *var = hlsl_ir_store(instr)->lhs.var;
++                bool root;
+ 
+-                if (adce_store_is_root(var))
++                if (state->precise)
++                {
++                    root = type_is_precise(var->data_type);
++                    state->any_precise |= root;
++                }
++                else
++                {
++                    root = adce_store_is_root(var);
++                }
++
++                if (root)
+                     adce_mark(ctx, state, instr);
+                 else if (hlsl_array_reserve(ctx, (void **)&var->adce_stores, &var->adce_store_capacity,
+                         var->adce_store_count + 1, sizeof(*var->adce_stores)))
+@@ -7927,7 +7974,7 @@ static void adce_collect(struct hlsl_ctx *ctx, struct adce_state *state, struct
+ 
+             case HLSL_IR_JUMP:
+                 /* Breaks and continues are needed when what they leave is. */
+-                if (hlsl_ir_jump(instr)->type != HLSL_IR_JUMP_BREAK
++                if (!state->precise && hlsl_ir_jump(instr)->type != HLSL_IR_JUMP_BREAK
+                         && hlsl_ir_jump(instr)->type != HLSL_IR_JUMP_CONTINUE)
+                     adce_mark(ctx, state, instr);
+                 break;
+@@ -7935,7 +7982,8 @@ static void adce_collect(struct hlsl_ctx *ctx, struct adce_state *state, struct
+             case HLSL_IR_RESOURCE_STORE:
+             case HLSL_IR_INTERLOCKED:
+             case HLSL_IR_SYNC:
+-                adce_mark(ctx, state, instr);
++                if (!state->precise)
++                    adce_mark(ctx, state, instr);
+                 break;
+ 
+             default:
+@@ -8278,6 +8326,87 @@ static bool adce_execute(struct hlsl_ctx *ctx, struct hlsl_block *body)
+     return progress;
+ }
+ 
++struct precise_spread
++{
++    struct adce_state *state;
++    bool changed;
++};
++
++/* A variable that is given a precise value is precise as a whole, and so is
++ * every other value stored to it: FXC marks "return float4(lam, w);" with
++ * only lam precise as precise throughout, w included. */
++static bool precise_spread_to_vars(struct hlsl_ctx *ctx, struct hlsl_ir_node *instr, void *context)
++{
++    struct precise_spread *spread = context;
++    struct hlsl_ir_store *store;
++
++    if (instr->type != HLSL_IR_STORE)
++        return false;
++    store = hlsl_ir_store(instr);
++    if (!store->rhs.node->adce_live || !store->lhs.var || store->lhs.var->adce_live)
++        return false;
++    adce_mark_var(ctx, spread->state, store->lhs.var);
++    adce_mark(ctx, spread->state, instr);
++    spread->changed = true;
++    return false;
++}
++
++static bool precise_from_adce(struct hlsl_ctx *ctx, struct hlsl_ir_node *instr, void *context)
++{
++    const bool *all = context;
++
++    if (*all || instr->adce_live)
++        instr->precise = true;
++    return false;
++}
++
++/* fxc2: precise. FXC gives every instruction that a precise variable's value
++ * depends on the precise flag: its operands, the stores to every variable it
++ * reads, and the if, loop or switch around any of them with its condition and
++ * jumps. That is the dependence adce_execute() follows from the stores that
++ * have an effect, here followed from the stores to precise variables. It has
++ * to run before copy propagation, which takes a precise temporary such as
++ * "precise float d = a * b;" out of the program and leaves its value with
++ * nothing to say so. The flag then goes with the value through clones and
++ * replacements, and the walk is run again before mad fusion and before
++ * the bytecode is generated, from what is precise by then: a pass that
++ * builds a value anew (vectorize_exprs()) passes the flag to what replaces the
++ * old value but not to what that is made of. Should the walk meet something
++ * it cannot follow, everything is precise. */
++static void mark_precise(struct hlsl_ctx *ctx, struct hlsl_block *body)
++{
++    struct adce_state state = {.precise = true};
++    struct precise_spread spread = {.state = &state};
++    struct hlsl_scope *scope;
++    struct hlsl_ir_var *var;
++    bool all;
++
++    LIST_FOR_EACH_ENTRY(scope, &ctx->scopes, struct hlsl_scope, entry)
++    {
++        LIST_FOR_EACH_ENTRY(var, &scope->vars, struct hlsl_ir_var, scope_entry)
++        {
++            adce_reset_var(var);
++        }
++    }
++    hlsl_transform_ir(ctx, adce_reset, body, NULL);
++
++    adce_collect(ctx, &state, body, NULL);
++    do
++    {
++        while (state.count && !state.failed)
++            adce_propagate(ctx, &state, state.worklist[--state.count]);
++        spread.changed = false;
++        if (state.any_precise && !state.failed)
++            hlsl_transform_ir(ctx, precise_spread_to_vars, body, &spread);
++    } while (spread.changed);
++    vkd3d_free(state.worklist);
++
++    if (!state.any_precise)
++        return;
++    all = state.failed;
++    hlsl_transform_ir(ctx, precise_from_adce, body, &all);
++}
++
+ static bool hlsl_tuning_enabled(const char *variable, bool default_value);
+ 
+ /* fxc2: scalar replacement of aggregates.
+@@ -8994,6 +9123,10 @@ static struct hlsl_ir_node *fuse_multiply_add(struct hlsl_ctx *ctx, struct hlsl_
+     expr = hlsl_ir_expr(instr);
+     if (expr->op != HLSL_OP2_ADD)
+         return NULL;
++    /* fxc2: a precise sum stays a multiplication and an addition, each
++     * rounded, as FXC leaves it: a driver may fuse a mad. */
++    if (instr->precise)
++        return NULL;
+ 
+     for (i = 0; i < 2; ++i)
+     {
+@@ -16426,6 +16559,62 @@ static void sm4_generate_vsir_instr_switch(struct hlsl_ctx *ctx,
+         return;
+ }
+ 
++/* fxc2: the precise flag, for the components each instruction writes, on the
++ * instructions made for a precise value: float arithmetic, comparisons,
++ * conversions and moves, as FXC writes it. Shader model 5 has the bits. */
++static void sm4_mark_vsir_precise(struct vsir_program *program, size_t first)
++{
++    size_t i;
++
++    for (i = first; i < program->instructions.count; ++i)
++    {
++        struct vsir_instruction *ins = &program->instructions.elements[i];
++
++        switch (ins->opcode)
++        {
++            case VSIR_OP_ADD:
++            case VSIR_OP_DIV:
++            case VSIR_OP_DP2:
++            case VSIR_OP_DP3:
++            case VSIR_OP_DP4:
++            case VSIR_OP_EQO:
++            case VSIR_OP_EQU:
++            case VSIR_OP_EXP:
++            case VSIR_OP_FRC:
++            case VSIR_OP_FTOI:
++            case VSIR_OP_FTOU:
++            case VSIR_OP_GEO:
++            case VSIR_OP_GEU:
++            case VSIR_OP_ITOF:
++            case VSIR_OP_LOG:
++            case VSIR_OP_LTO:
++            case VSIR_OP_LTU:
++            case VSIR_OP_MAD:
++            case VSIR_OP_MAX:
++            case VSIR_OP_MIN:
++            case VSIR_OP_MOV:
++            case VSIR_OP_MOVC:
++            case VSIR_OP_MUL:
++            case VSIR_OP_NEO:
++            case VSIR_OP_NEU:
++            case VSIR_OP_RCP:
++            case VSIR_OP_ROUND_NE:
++            case VSIR_OP_ROUND_NI:
++            case VSIR_OP_ROUND_PI:
++            case VSIR_OP_ROUND_Z:
++            case VSIR_OP_RSQ:
++            case VSIR_OP_SQRT:
++            case VSIR_OP_UTOF:
++                if (ins->dst_count == 1)
++                    ins->flags |= (ins->dst[0].write_mask & VKD3DSP_WRITEMASK_ALL) << VKD3DSI_PRECISE_SHIFT;
++                break;
++
++            default:
++                break;
++        }
++    }
++}
++
+ static void sm4_generate_vsir_block(struct hlsl_ctx *ctx, struct hlsl_block *block, struct vsir_program *program)
+ {
+     struct vkd3d_string_buffer *dst_type_string;
+@@ -16433,6 +16622,8 @@ static void sm4_generate_vsir_block(struct hlsl_ctx *ctx, struct hlsl_block *blo
+ 
+     LIST_FOR_EACH_ENTRY_SAFE(instr, next, &block->instrs, struct hlsl_ir_node, entry)
+     {
++        size_t first = program->instructions.count;
++
+         if (instr->data_type)
+         {
+             if (instr->data_type->class != HLSL_CLASS_SCALAR && instr->data_type->class != HLSL_CLASS_VECTOR)
+@@ -16505,6 +16696,11 @@ static void sm4_generate_vsir_block(struct hlsl_ctx *ctx, struct hlsl_block *blo
+             default:
+                 break;
+         }
++
++        /* The blocks of an if, loop or switch see to their own. */
++        if (instr->precise && hlsl_version_ge(ctx, 5, 0) && instr->type != HLSL_IR_IF
++                && instr->type != HLSL_IR_LOOP && instr->type != HLSL_IR_SWITCH)
++            sm4_mark_vsir_precise(program, first);
+     }
+ }
+ 
+@@ -16517,6 +16713,8 @@ static void sm4_generate_vsir_add_function(struct hlsl_ctx *ctx, struct list *se
+ 
+     ctx->is_patch_constant_func = func == ctx->patch_constant_func;
+ 
++    if (hlsl_version_ge(ctx, 5, 0))
++        mark_precise(ctx, body);
+     compute_liveness(ctx, body);
+     mark_indexable_vars(ctx, body);
+     allocate_temp_registers(ctx, body);
+@@ -18767,10 +18965,64 @@ static void resolve_continues(struct hlsl_ctx *ctx, struct hlsl_block *block, st
+     }
+ }
+ 
++/* fxc2: hlsl_transform_ir() visits a loop's body before the loop. For an
++ * [unroll] loop inside another [unroll] loop that tried the inner one first,
++ * while a bound taken from the outer counter ("for (k = 0; k < j; ++k)") was
++ * not a constant yet: it ran into the limit of 1024 iterations, an error,
++ * where FXC unrolls both. So an [unroll] loop inside an [unroll] loop waits
++ * until the outer one has been unrolled, and its copies are tried in the next
++ * round with the counter known. Other loops are visited as before. */
++static bool unroll_loops_outer_first(struct hlsl_ctx *ctx, struct hlsl_block *block,
++        struct hlsl_block *program, bool in_forced, unsigned int *deferred)
++{
++    struct hlsl_ir_node *instr, *next;
++    bool progress = false;
++
++    if (ctx->result)
++        return false;
++
++    LIST_FOR_EACH_ENTRY_SAFE(instr, next, &block->instrs, struct hlsl_ir_node, entry)
++    {
++        if (instr->type == HLSL_IR_IF)
++        {
++            struct hlsl_ir_if *iff = hlsl_ir_if(instr);
++
++            progress |= unroll_loops_outer_first(ctx, &iff->then_block, program, in_forced, deferred);
++            progress |= unroll_loops_outer_first(ctx, &iff->else_block, program, in_forced, deferred);
++        }
++        else if (instr->type == HLSL_IR_SWITCH)
++        {
++            struct hlsl_ir_switch_case *c;
++
++            LIST_FOR_EACH_ENTRY(c, &hlsl_ir_switch(instr)->cases, struct hlsl_ir_switch_case, entry)
++                progress |= unroll_loops_outer_first(ctx, &c->body, program, in_forced, deferred);
++        }
++        else if (instr->type == HLSL_IR_LOOP)
++        {
++            struct hlsl_ir_loop *loop = hlsl_ir_loop(instr);
++            bool forced = loop->unroll_type == HLSL_LOOP_FORCE_UNROLL;
++
++            progress |= unroll_loops_outer_first(ctx, &loop->body, program, in_forced || forced, deferred);
++            progress |= unroll_loops_outer_first(ctx, &loop->iter, program, in_forced || forced, deferred);
++            if (in_forced && forced)
++            {
++                ++*deferred;
++                continue;
++            }
++        }
++
++        progress |= unroll_loops(ctx, instr, program);
++    }
++
++    return progress;
++}
++
+ static void loop_unrolling_execute(struct hlsl_ctx *ctx, struct hlsl_block *block)
+ {
+     /* These are required by copy propagation, which in turn is required for
+      * unrolling. */
++    bool idle = false;
++
+     split_copies(ctx, block);
+     for (;;)
+     {
+@@ -18779,9 +19031,24 @@ static void loop_unrolling_execute(struct hlsl_ctx *ctx, struct hlsl_block *bloc
+          * loop it unrolls, which is most of the compile time once more than
+          * a few loops qualify. One loop per nesting level and round is as
+          * good: each attempt propagates constants up to its loop by itself. */
+-        if (hlsl_version_ge(ctx, 4, 0) ? !hlsl_transform_ir(ctx, unroll_loops, block, block)
+-                : !hlsl_transform_ir_once(ctx, unroll_loops, block, block))
++        if (hlsl_version_ge(ctx, 4, 0))
++        {
++            unsigned int deferred = 0;
++
++            /* A round that unrolled nothing has given up on every enclosing
++             * [unroll] loop, so the deferred ones are tried in the next; a
++             * second such round in a row ends it whatever happens. */
++            if (unroll_loops_outer_first(ctx, block, block, false, &deferred))
++                idle = false;
++            else if (!deferred || ctx->result || idle)
++                break;
++            else
++                idle = true;
++        }
++        else if (!hlsl_transform_ir_once(ctx, unroll_loops, block, block))
++        {
+             break;
++        }
+     }
+     if (hlsl_version_has_sm1_loop_support(ctx))
+         hlsl_transform_ir(ctx, identify_loop_limiters, block, block);
+@@ -19920,6 +20187,7 @@ static void process_entry_function(struct hlsl_ctx *ctx, struct vsir_program *pr
+     compute_liveness(ctx, body);
+     transform_derefs(ctx, divert_written_uniform_derefs_to_temp, body);
+ 
++    mark_precise(ctx, body);
+     loop_unrolling_execute(ctx, body);
+     hlsl_run_const_passes(ctx, body);
+ 
+@@ -20028,7 +20296,10 @@ static void process_entry_function(struct hlsl_ctx *ctx, struct vsir_program *pr
+         hlsl_run_folding_passes(ctx, body);
+     if (hlsl_version_ge(ctx, 4, 0) && !ctx->compile_info.enforce_ieee_754_fp
+             && hlsl_tuning_enabled("VKD3D_HLSL_MAD", true))
++    {
++        mark_precise(ctx, body);
+         replace_ir(ctx, fuse_multiply_add, body);
++    }
+     run_dead_code_elimination_passes(ctx, body);
+ 
+     /* TODO: move forward, remove when no longer needed */
+-- 
+2.43.0
+
